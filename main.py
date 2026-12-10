@@ -38,7 +38,36 @@ from pathlib import Path
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 # Import database module
-from database import get_db, init_db, migrate_data, hash_password, verify_password
+from database import (
+    get_db,
+    init_db,
+    migrate_data,
+    hash_password,
+    verify_password,
+    db_fetchrow,
+    db_fetch,
+    db_fetchval,
+    db_execute,
+)
+from services.auth_service import (
+    SECRET_KEY,
+    ALGORITHM,
+    ACCESS_TOKEN_EXPIRE_MINUTES,
+    REFRESH_TOKEN_EXPIRE_DAYS,
+    security,
+    create_access_token,
+    create_refresh_token,
+    verify_token,
+    verify_refresh_token,
+)
+from services.notification_service import create_notification
+from routers import notifications as notifications_router
+from routers import store as store_router
+from routers import scanner as scanner_router
+from routers import promoter as promoter_router
+from routers import subscriptions as subscriptions_router
+from routers import withdrawals as withdrawals_router
+from routers import admin as admin_router
 
 # Load environment variables
 load_dotenv()
@@ -83,16 +112,19 @@ async def lifespan(app: FastAPI):
 # ============================================
 
 app = FastAPI(
-    title="SkinGlow AI Master Production",
-    description="Professional Skin Analysis and E-commerce API - Pan-African",
-    version="5.2.0",
+    title="SkinSightAI Master Production",
+    description="Your Personal Skin Assistant, Affiliate & E-commerce API",
+    version="6.0.0",
     lifespan=lifespan
 )
 
 # CORS Configuration for production
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=os.getenv('ALLOWED_ORIGINS', 'http://localhost:3000,http://localhost:8000,https://skinglow.com').split(','),
+    allow_origins=os.getenv(
+        'ALLOWED_ORIGINS',
+        'http://localhost:3000,http://localhost:3001,http://localhost:8000,http://localhost:8081,http://localhost:19006,https://skinglow.com,https://skinsightai.com'
+    ).split(','),
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
     allow_headers=["*"],
@@ -100,75 +132,15 @@ app.add_middleware(
 )
 
 # ============================================
-# SECURITY CONFIGURATION
+# SECURITY CONFIGURATION (Imported from services.auth_service)
 # ============================================
-
-SECRET_KEY = os.getenv('SECRET_KEY')
-if not SECRET_KEY or len(SECRET_KEY) < 32:
-    SECRET_KEY = 'skin-sight-ai-africa-secret-key-2024-master-production'
-    logger.warning("Using default SECRET_KEY. Please set a secure key in production!")
-
-ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv('ACCESS_TOKEN_EXPIRE_MINUTES', '30'))
-REFRESH_TOKEN_EXPIRE_DAYS = int(os.getenv('REFRESH_TOKEN_EXPIRE_DAYS', '7'))
-security = HTTPBearer()
-
-def create_access_token(data: dict, expires_delta: timedelta = None) -> str:
-    to_encode = data.copy()
-    expire = datetime.utcnow() + (expires_delta or timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))
-    to_encode.update({"exp": expire, "type": "access"})
-    return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
-
-def create_refresh_token(user_id: str) -> str:
-    expire = datetime.utcnow() + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
-    return jwt.encode(
-        {"sub": user_id, "exp": expire, "type": "refresh"},
-        SECRET_KEY,
-        algorithm=ALGORITHM
-    )
-
-def verify_token(credentials: HTTPAuthorizationCredentials = Depends(security)) -> str:
-    token = credentials.credentials
-    try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        user_id = payload.get("user_id") or payload.get("sub")
-        token_type = payload.get("type")
-        
-        if not user_id or token_type != "access":
-            raise HTTPException(status_code=401, detail="Invalid token")
-        
-        return user_id
-    except jwt.ExpiredSignatureError:
-        raise HTTPException(status_code=401, detail="Token expired")
-    except jwt.InvalidTokenError:
-        raise HTTPException(status_code=401, detail="Invalid token")
-
-def verify_refresh_token(token: str) -> str:
-    try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        user_id = payload.get("sub")
-        token_type = payload.get("type")
-        
-        if not user_id or token_type != "refresh":
-            raise HTTPException(status_code=401, detail="Invalid refresh token")
-        
-        return user_id
-    except jwt.ExpiredSignatureError:
-        raise HTTPException(status_code=401, detail="Refresh token expired")
-    except jwt.InvalidTokenError:
-        raise HTTPException(status_code=401, detail="Invalid refresh token")
 
 def require_role(required_role: str):
     def decorator(func):
         @wraps(func)
         async def wrapper(*args, user_id: str = Depends(verify_token), **kwargs):
             async with get_db() as conn:
-                if hasattr(conn, 'fetchrow'):
-                    user = await conn.fetchrow("SELECT role FROM users WHERE id = $1", user_id)
-                else:
-                    cursor = await conn.execute("SELECT role FROM users WHERE id = ?", (user_id,))
-                    user = await cursor.fetchone()
-                
+                user = await db_fetchrow(conn, "SELECT role FROM users WHERE id = $1", user_id)
                 if not user or user["role"] != required_role:
                     raise HTTPException(status_code=403, detail="Insufficient permissions")
             return await func(*args, user_id=user_id, **kwargs)
@@ -186,6 +158,9 @@ class RegisterRequest(BaseModel):
     phone: Optional[str] = None
     address: Optional[str] = None
     role: Optional[str] = "customer"
+    referral_code: Optional[str] = None
+    promo_code: Optional[str] = None
+    click_token: Optional[str] = None
 
 class LoginRequest(BaseModel):
     email: EmailStr
@@ -1059,85 +1034,58 @@ async def upload_profile_image(file: UploadFile = File(...), user_id: str = Depe
         raise HTTPException(status_code=400, detail="Invalid file type")
     
     async with get_db() as conn:
-        if hasattr(conn, 'fetchrow'):
-            old = await conn.fetchrow("SELECT profile_image FROM users WHERE id = $1", user_id)
-        else:
-            cursor = await conn.execute("SELECT profile_image FROM users WHERE id = ?", (user_id,))
-            old = await cursor.fetchone()
-        
-        if old and old.get('profile_image'):
-            old_path = os.path.join(UPLOAD_DIR, os.path.basename(old['profile_image']))
+        old = await db_fetchrow(conn, "SELECT profile_image FROM users WHERE id = $1", user_id)
+        if old and old.get("profile_image"):
+            old_path = os.path.join(UPLOAD_DIR, os.path.basename(old["profile_image"]))
             if os.path.exists(old_path):
                 os.remove(old_path)
-    
+
     filename = f"{user_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}{file_extension}"
     filepath = os.path.join(UPLOAD_DIR, filename)
-    
+
     with open(filepath, "wb") as buffer:
         buffer.write(contents)
-    
+
     image_path = f"/uploads/profiles/{filename}"
     base_url = os.getenv('BASE_URL', 'https://skinglow-backend-production.up.railway.app')
     full_url = f"{base_url}{image_path}"
-    
+
     async with get_db() as conn:
-        if hasattr(conn, 'execute'):
-            await conn.execute("UPDATE users SET profile_image = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2", image_path, user_id)
-        else:
-            await conn.execute("UPDATE users SET profile_image = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", image_path, user_id)
-    
+        await db_execute(conn, "UPDATE users SET profile_image = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2", image_path, user_id)
+
     return {"success": True, "profile_image": full_url, "message": "Profile image uploaded successfully"}
 
 @app.get("/users/profile/image")
 async def get_profile_image(user_id: str = Depends(verify_token)):
     async with get_db() as conn:
-        if hasattr(conn, 'fetchrow'):
-            user = await conn.fetchrow("SELECT profile_image FROM users WHERE id = $1", user_id)
-        else:
-            cursor = await conn.execute("SELECT profile_image FROM users WHERE id = ?", (user_id,))
-            user = await cursor.fetchone()
-        
-        if not user or not user['profile_image']:
+        user = await db_fetchrow(conn, "SELECT profile_image FROM users WHERE id = $1", user_id)
+        if not user or not user.get("profile_image"):
             return {"success": True, "profile_image": None}
-        
+
         base_url = os.getenv('BASE_URL', 'https://skinglow-backend-production.up.railway.app')
         if user['profile_image'].startswith('http'):
             image_url = user['profile_image']
         else:
             image_url = f"{base_url}{user['profile_image']}"
-        
+
         return {"success": True, "profile_image": image_url}
 
 @app.delete("/users/profile/image")
 async def delete_profile_image(user_id: str = Depends(verify_token)):
     async with get_db() as conn:
-        if hasattr(conn, 'fetchrow'):
-            user = await conn.fetchrow("SELECT profile_image FROM users WHERE id = $1", user_id)
-        else:
-            cursor = await conn.execute("SELECT profile_image FROM users WHERE id = ?", (user_id,))
-            user = await cursor.fetchone()
-        
-        if user and user.get('profile_image'):
-            filepath = os.path.join(UPLOAD_DIR, os.path.basename(user['profile_image']))
+        user = await db_fetchrow(conn, "SELECT profile_image FROM users WHERE id = $1", user_id)
+        if user and user.get("profile_image"):
+            filepath = os.path.join(UPLOAD_DIR, os.path.basename(user["profile_image"]))
             if os.path.exists(filepath):
                 os.remove(filepath)
-        
-        if hasattr(conn, 'execute'):
-            await conn.execute("UPDATE users SET profile_image = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = $1", user_id)
-        else:
-            await conn.execute("UPDATE users SET profile_image = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?", user_id)
-    
+        await db_execute(conn, "UPDATE users SET profile_image = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = $1", user_id)
+
     return {"success": True, "message": "Profile image deleted successfully"}
 
 @app.get("/users/{target_user_id}/profile-image")
 async def get_other_profile_image(target_user_id: str):
     async with get_db() as conn:
-        if hasattr(conn, 'fetchrow'):
-            user = await conn.fetchrow("SELECT profile_image FROM users WHERE id = $1", target_user_id)
-        else:
-            cursor = await conn.execute("SELECT profile_image FROM users WHERE id = ?", (target_user_id,))
-            user = await cursor.fetchone()
-        
+        user = await db_fetchrow(conn, "SELECT profile_image FROM users WHERE id = $1", target_user_id)
         if not user or not user.get('profile_image'):
             default_path = os.path.join(STATIC_DIR, "default-avatar.png")
             if os.path.exists(default_path):
@@ -1189,40 +1137,92 @@ async def test_db():
 async def register(request: RegisterRequest):
     try:
         async with get_db() as conn:
-            if hasattr(conn, 'fetchrow'):
-                existing = await conn.fetchrow("SELECT id FROM users WHERE email = $1", request.email)
-            else:
-                cursor = await conn.execute("SELECT id FROM users WHERE email = ?", (request.email,))
-                existing = await cursor.fetchone()
-            
+            existing = await db_fetchrow(conn, "SELECT id FROM users WHERE email = $1", request.email)
             if existing:
                 return JSONResponse(status_code=400, content={"success": False, "message": "Email already registered"})
-            
+
             user_id = str(uuid.uuid4())
             password_hash = hash_password(request.password)
-            is_approved = 1 if request.role == 'customer' else 0
-            
-            if hasattr(conn, 'execute'):
-                await conn.execute(
-                    """INSERT INTO users (id, email, password_hash, name, role, is_approved, phone, address, created_at, updated_at) 
-                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)""",
-                    user_id, request.email, password_hash, request.name, request.role, is_approved, request.phone, request.address
-                )
-            else:
-                await conn.execute(
-                    """INSERT INTO users (id, email, password_hash, name, role, is_approved, phone, address, created_at, updated_at) 
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)""",
-                    user_id, request.email, password_hash, request.name, request.role, is_approved, request.phone, request.address
-                )
-        
-        access_token = create_access_token({"sub": request.email, "user_id": user_id, "role": request.role})
+            role = request.role or "customer"
+            is_approved = 1 if role == 'customer' else 0
+
+            await db_execute(
+                conn,
+                """INSERT INTO users (id, email, password_hash, name, role, is_approved, is_active, phone, address, created_at, updated_at)
+                   VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)""",
+                user_id, request.email, password_hash, request.name, role, is_approved, request.phone, request.address
+            )
+
+            # Optional referral attribution during customer registration
+            if role == "customer" and (request.referral_code or request.promo_code or request.click_token):
+                promoter_id = None
+                ref_code = request.referral_code
+                promo_code = request.promo_code
+                click_id = None
+                source = "link"
+
+                if ref_code:
+                    rl = await db_fetchrow(conn, "SELECT promoter_id, code FROM referral_links WHERE UPPER(code) = UPPER($1)", ref_code)
+                    if rl:
+                        promoter_id = rl["promoter_id"]
+                        ref_code = rl["code"]
+                if not promoter_id and promo_code:
+                    pc = await db_fetchrow(conn, "SELECT id, promoter_id, code FROM promo_codes WHERE UPPER(code) = UPPER($1) AND is_active = 1", promo_code)
+                    if pc:
+                        promoter_id = pc["promoter_id"]
+                        promo_code = pc["code"]
+                        source = "promo_code"
+                        await db_execute(conn, "UPDATE promo_codes SET usage_count = usage_count + 1 WHERE id = $1", pc["id"])
+                if request.click_token:
+                    clk = await db_fetchrow(conn, "SELECT id, promoter_id, referral_code FROM referral_clicks WHERE click_token = $1", request.click_token)
+                    if clk:
+                        click_id = clk["id"]
+                        promoter_id = promoter_id or clk["promoter_id"]
+                        ref_code = ref_code or clk["referral_code"]
+
+                if promoter_id:
+                    promoter = await db_fetchrow(conn, "SELECT id, user_id, status FROM promoters WHERE id = $1", promoter_id)
+                    if promoter and promoter["status"] == "approved" and promoter["user_id"] != user_id:
+                        ref_id = str(uuid.uuid4())
+                        await db_execute(
+                            conn,
+                            """INSERT INTO referrals (id, promoter_id, customer_user_id, referral_code, promo_code, click_id, attribution_source, status)
+                               VALUES ($1, $2, $3, $4, $5, $6, $7, 'registered')""",
+                            ref_id, promoter_id, user_id, ref_code, promo_code, click_id, source
+                        )
+                        await create_notification(
+                            conn,
+                            promoter["user_id"],
+                            "New Referral Registered",
+                            "A new customer registered using your referral link.",
+                            "new_referral",
+                            {"referral_id": ref_id},
+                        )
+
+            verify_token_val = uuid.uuid4().hex[:8].upper()
+            await db_execute(
+                conn,
+                """INSERT INTO email_verification_tokens (id, user_id, token, expires_at)
+                   VALUES ($1, $2, $3, $4)""",
+                str(uuid.uuid4()), user_id, verify_token_val, datetime.utcnow() + timedelta(hours=24)
+            )
+            await create_notification(
+                conn,
+                user_id,
+                "Welcome to SkinSightAI",
+                "Start with a quick skin scan or ingredient check to personalize your routine.",
+                "welcome",
+                {},
+            )
+
+        access_token = create_access_token({"sub": request.email, "user_id": user_id, "role": role})
         refresh_token = create_refresh_token(user_id)
-        
+
         return {
             "success": True,
             "access_token": access_token,
             "refresh_token": refresh_token,
-            "user": {"id": user_id, "email": request.email, "name": request.name, "role": request.role, "is_approved": is_approved}
+            "user": {"id": user_id, "email": request.email, "name": request.name, "role": role, "is_approved": is_approved, "email_verified": 0}
         }
     except Exception as e:
         logger.error(f"Registration error: {e}")
@@ -1232,37 +1232,40 @@ async def register(request: RegisterRequest):
 async def login(request: LoginRequest):
     try:
         async with get_db() as conn:
-            if hasattr(conn, 'fetchrow'):
-                user = await conn.fetchrow(
-                    "SELECT id, email, password_hash, name, role, is_approved, phone, address, profile_image, created_at FROM users WHERE email = $1",
-                    request.email
-                )
-            else:
-                cursor = await conn.execute(
-                    "SELECT id, email, password_hash, name, role, is_approved, phone, address, profile_image, created_at FROM users WHERE email = ?",
-                    (request.email,)
-                )
-                user = await cursor.fetchone()
-            
+            user = await db_fetchrow(
+                conn,
+                "SELECT id, email, password_hash, name, role, is_approved, is_active, email_verified, phone, address, profile_image, created_at FROM users WHERE email = $1",
+                request.email
+            )
+
             if not user or not verify_password(request.password, user["password_hash"]):
                 return JSONResponse(status_code=401, content={"success": False, "message": "Invalid email or password"})
-            
+
+            if user.get("is_active") == 0:
+                return JSONResponse(status_code=403, content={"success": False, "message": "Account is suspended or deactivated"})
+
             if user["role"] == "vendor" and user["is_approved"] == 0:
                 return JSONResponse(status_code=403, content={"success": False, "message": "Your vendor account is pending approval"})
-            
-            if hasattr(conn, 'execute'):
-                await conn.execute("UPDATE users SET last_login = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $1", user["id"])
-            else:
-                await conn.execute("UPDATE users SET last_login = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?", user["id"])
-        
+
+            await db_execute(conn, "UPDATE users SET last_login = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $1", user["id"])
+
+            promoter_status = None
+            if user["role"] == "promoter":
+                prom = await db_fetchrow(conn, "SELECT status FROM promoters WHERE user_id = $1", user["id"])
+                promoter_status = prom["status"] if prom else "pending"
+
         access_token = create_access_token({"sub": user["email"], "user_id": user["id"], "role": user["role"]})
         refresh_token = create_refresh_token(user["id"])
-        
+
         profile_image = user.get("profile_image")
         base_url = os.getenv('BASE_URL', 'https://skinglow-backend-production.up.railway.app')
         if profile_image and not profile_image.startswith('http'):
             profile_image = f"{base_url}{profile_image}"
-        
+
+        created_at = user.get("created_at")
+        if hasattr(created_at, "isoformat"):
+            created_at = created_at.isoformat()
+
         return {
             "success": True,
             "access_token": access_token,
@@ -1273,10 +1276,12 @@ async def login(request: LoginRequest):
                 "name": user["name"],
                 "role": user["role"],
                 "is_approved": user["is_approved"],
+                "promoter_status": promoter_status,
+                "email_verified": user.get("email_verified", 0),
                 "phone": user["phone"],
                 "address": user["address"],
                 "profile_image": profile_image,
-                "created_at": user["created_at"]
+                "created_at": created_at
             }
         }
     except Exception as e:
@@ -1288,15 +1293,10 @@ async def refresh_token(request: RefreshTokenRequest):
     try:
         user_id = verify_refresh_token(request.refresh_token)
         async with get_db() as conn:
-            if hasattr(conn, 'fetchrow'):
-                user = await conn.fetchrow("SELECT id, email, role FROM users WHERE id = $1", user_id)
-            else:
-                cursor = await conn.execute("SELECT id, email, role FROM users WHERE id = ?", (user_id,))
-                user = await cursor.fetchone()
-            
+            user = await db_fetchrow(conn, "SELECT id, email, role FROM users WHERE id = $1", user_id)
             if not user:
                 return JSONResponse(status_code=401, content={"success": False, "message": "User not found"})
-        
+
         new_access_token = create_access_token({"sub": user["email"], "user_id": user["id"], "role": user["role"]})
         return {"success": True, "access_token": new_access_token}
     except HTTPException as e:
@@ -1309,35 +1309,78 @@ async def refresh_token(request: RefreshTokenRequest):
 async def logout(user_id: str = Depends(verify_token)):
     return {"success": True, "message": "Logged out successfully"}
 
+@app.post("/auth/forgot-password")
+async def forgot_password(request: ForgotPasswordRequest):
+    async with get_db() as conn:
+        user = await db_fetchrow(conn, "SELECT id FROM users WHERE email = $1", request.email)
+        if user:
+            token = uuid.uuid4().hex[:8].upper()
+            await db_execute(
+                conn,
+                "INSERT INTO password_reset_tokens (id, user_id, token, expires_at) VALUES ($1, $2, $3, $4)",
+                str(uuid.uuid4()), user["id"], token, datetime.utcnow() + timedelta(minutes=30)
+            )
+            logger.info("Password reset token generated for %s", request.email)
+    return {"success": True, "message": "If the email exists, password reset instructions have been issued."}
+
+@app.post("/auth/reset-password")
+async def reset_password(request: ResetPasswordRequest):
+    async with get_db() as conn:
+        row = await db_fetchrow(
+            conn, "SELECT * FROM password_reset_tokens WHERE token = $1 AND used = 0", request.token
+        )
+        if not row:
+            raise HTTPException(status_code=400, detail="Invalid or already used reset token")
+        await db_execute(conn, "UPDATE users SET password_hash = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2", hash_password(request.new_password), row["user_id"])
+        await db_execute(conn, "UPDATE password_reset_tokens SET used = 1 WHERE id = $1", row["id"])
+    return {"success": True, "message": "Password reset successfully"}
+
+@app.post("/auth/verify-email")
+async def verify_email(token: str, user_id: str = Depends(verify_token)):
+    async with get_db() as conn:
+        row = await db_fetchrow(
+            conn, "SELECT * FROM email_verification_tokens WHERE user_id = $1 AND token = $2 AND used = 0", user_id, token
+        )
+        if not row:
+            raise HTTPException(status_code=400, detail="Invalid verification code")
+        await db_execute(conn, "UPDATE email_verification_tokens SET used = 1 WHERE id = $1", row["id"])
+        await db_execute(conn, "UPDATE users SET email_verified = 1, updated_at = CURRENT_TIMESTAMP WHERE id = $1", user_id)
+    return {"success": True, "message": "Email verified successfully"}
+
+@app.post("/auth/resend-verification")
+async def resend_verification(user_id: str = Depends(verify_token)):
+    async with get_db() as conn:
+        token = uuid.uuid4().hex[:8].upper()
+        await db_execute(
+            conn,
+            "INSERT INTO email_verification_tokens (id, user_id, token, expires_at) VALUES ($1, $2, $3, $4)",
+            str(uuid.uuid4()), user_id, token, datetime.utcnow() + timedelta(hours=24)
+        )
+    return {"success": True, "message": "Verification code issued"}
+
 @app.get("/users/me")
 async def get_current_user(user_id: str = Depends(verify_token)):
     async with get_db() as conn:
-        if hasattr(conn, 'fetchrow'):
-            user = await conn.fetchrow(
-                """SELECT id, email, name, role, is_approved, created_at, updated_at, 
-                          last_login, phone, address, profile_image 
-                   FROM users WHERE id = $1""",
-                user_id
-            )
-        else:
-            cursor = await conn.execute(
-                """SELECT id, email, name, role, is_approved, created_at, updated_at, 
-                          last_login, phone, address, profile_image 
-                   FROM users WHERE id = ?""",
-                (user_id,)
-            )
-            user = await cursor.fetchone()
-        
+        user = await db_fetchrow(
+            conn,
+            """SELECT id, email, name, role, is_approved, is_active, email_verified, created_at, updated_at,
+                      last_login, phone, address, profile_image
+               FROM users WHERE id = $1""",
+            user_id
+        )
         if not user:
             return JSONResponse(status_code=404, content={"success": False, "message": "User not found"})
-        
-        user_dict = dict(user)
-        if user_dict.get('profile_image'):
+
+        if user.get('profile_image'):
             base_url = os.getenv('BASE_URL', 'https://skinglow-backend-production.up.railway.app')
-            if not user_dict['profile_image'].startswith('http'):
-                user_dict['profile_image'] = f"{base_url}{user_dict['profile_image']}"
-        
-        return {"success": True, "user": user_dict}
+            if not user['profile_image'].startswith('http'):
+                user['profile_image'] = f"{base_url}{user['profile_image']}"
+
+        for k in ("created_at", "updated_at", "last_login"):
+            if hasattr(user.get(k), "isoformat"):
+                user[k] = user[k].isoformat()
+
+        return {"success": True, "user": user}
 
 @app.put("/users/me")
 async def update_profile(request: UpdateProfileRequest, user_id: str = Depends(verify_token)):
@@ -1345,71 +1388,43 @@ async def update_profile(request: UpdateProfileRequest, user_id: str = Depends(v
         updates = []
         params = []
         if request.name is not None:
-            if hasattr(conn, 'execute'):
-                updates.append(f"name = ${len(params) + 1}")
-            else:
-                updates.append("name = ?")
+            updates.append(f"name = ${len(params) + 1}")
             params.append(request.name)
         if request.phone is not None:
-            if hasattr(conn, 'execute'):
-                updates.append(f"phone = ${len(params) + 1}")
-            else:
-                updates.append("phone = ?")
+            updates.append(f"phone = ${len(params) + 1}")
             params.append(request.phone)
         if request.address is not None:
-            if hasattr(conn, 'execute'):
-                updates.append(f"address = ${len(params) + 1}")
-            else:
-                updates.append("address = ?")
+            updates.append(f"address = ${len(params) + 1}")
             params.append(request.address)
-        
+
         if updates:
             updates.append("updated_at = CURRENT_TIMESTAMP")
-            if hasattr(conn, 'execute'):
-                query = f"UPDATE users SET {', '.join(updates)} WHERE id = ${len(params) + 1}"
-            else:
-                query = f"UPDATE users SET {', '.join(updates)} WHERE id = ?"
+            query = f"UPDATE users SET {', '.join(updates)} WHERE id = ${len(params) + 1}"
             params.append(user_id)
-            await conn.execute(query, *params)
-        
-        if hasattr(conn, 'fetchrow'):
-            user = await conn.fetchrow(
-                "SELECT id, email, name, role, phone, address, profile_image FROM users WHERE id = $1",
-                user_id
-            )
-        else:
-            cursor = await conn.execute(
-                "SELECT id, email, name, role, phone, address, profile_image FROM users WHERE id = ?",
-                (user_id,)
-            )
-            user = await cursor.fetchone()
-        
-        user_dict = dict(user)
-        if user_dict.get('profile_image'):
+            await db_execute(conn, query, *params)
+
+        user = await db_fetchrow(
+            conn,
+            "SELECT id, email, name, role, phone, address, profile_image FROM users WHERE id = $1",
+            user_id
+        )
+        if user and user.get('profile_image'):
             base_url = os.getenv('BASE_URL', 'https://skinglow-backend-production.up.railway.app')
-            if not user_dict['profile_image'].startswith('http'):
-                user_dict['profile_image'] = f"{base_url}{user_dict['profile_image']}"
-        
-        return {"success": True, "user": user_dict, "message": "Profile updated successfully"}
+            if not user['profile_image'].startswith('http'):
+                user['profile_image'] = f"{base_url}{user['profile_image']}"
+
+        return {"success": True, "user": user, "message": "Profile updated successfully"}
 
 @app.post("/auth/change-password")
 async def change_password(request: ChangePasswordRequest, user_id: str = Depends(verify_token)):
     async with get_db() as conn:
-        if hasattr(conn, 'fetchrow'):
-            user = await conn.fetchrow("SELECT password_hash FROM users WHERE id = $1", user_id)
-        else:
-            cursor = await conn.execute("SELECT password_hash FROM users WHERE id = ?", (user_id,))
-            user = await cursor.fetchone()
-        
+        user = await db_fetchrow(conn, "SELECT password_hash FROM users WHERE id = $1", user_id)
         if not user or not verify_password(request.old_password, user["password_hash"]):
             return JSONResponse(status_code=400, content={"success": False, "message": "Current password is incorrect"})
-        
+
         new_password_hash = hash_password(request.new_password)
-        if hasattr(conn, 'execute'):
-            await conn.execute("UPDATE users SET password_hash = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2", new_password_hash, user_id)
-        else:
-            await conn.execute("UPDATE users SET password_hash = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", new_password_hash, user_id)
-    
+        await db_execute(conn, "UPDATE users SET password_hash = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2", new_password_hash, user_id)
+
     return {"success": True, "message": "Password changed successfully"}
 
 # ============================================
@@ -1431,26 +1446,24 @@ async def analyze_skin(file: UploadFile = File(...), user_id: str = Depends(veri
         
         analysis_id = str(uuid.uuid4())
         async with get_db() as conn:
-            if hasattr(conn, 'execute'):
-                await conn.execute(
-                    """INSERT INTO analyses (id, user_id, skin_type, skin_name, confidence, characteristics, recommendations, recommended_oils, method) 
-                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)""",
-                    analysis_id, user_id, skin_type, skin_data["name"], confidence,
-                    "|".join(skin_data["characteristics"]),
-                    "|".join(skin_data["recommendations"]),
-                    "|".join(skin_data["oils"]),
-                    method
-                )
-            else:
-                await conn.execute(
-                    """INSERT INTO analyses (id, user_id, skin_type, skin_name, confidence, characteristics, recommendations, recommended_oils, method) 
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    analysis_id, user_id, skin_type, skin_data["name"], confidence,
-                    "|".join(skin_data["characteristics"]),
-                    "|".join(skin_data["recommendations"]),
-                    "|".join(skin_data["oils"]),
-                    method
-                )
+            await db_execute(
+                conn,
+                """INSERT INTO analyses (id, user_id, skin_type, skin_name, confidence, characteristics, recommendations, recommended_oils, method)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)""",
+                analysis_id, user_id, skin_type, skin_data["name"], confidence,
+                "|".join(skin_data["characteristics"]),
+                "|".join(skin_data["recommendations"]),
+                "|".join(skin_data["oils"]),
+                method
+            )
+            await create_notification(
+                conn,
+                user_id,
+                "Skin Analysis Completed",
+                f"Your {skin_data['name']} report is ready ({int(confidence * 100)}% confidence).",
+                "analysis_completed",
+                {"analysis_id": analysis_id, "skin_type": skin_type},
+            )
         
         return {
             "success": True,
@@ -1635,55 +1648,37 @@ async def analyze_with_questionnaire(
         questionnaire_id = str(uuid.uuid4())
         
         async with get_db() as conn:
-            # Save analysis
-            if hasattr(conn, 'execute'):
-                await conn.execute(
-                    """INSERT INTO analyses (id, user_id, skin_type, skin_name, confidence, characteristics, recommendations, recommended_oils, method) 
-                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)""",
-                    analysis_id, user_id, final_skin_type, skin_data["name"], final_confidence,
-                    "|".join(skin_data["characteristics"]),
-                    "|".join(personalized_recommendations),
-                    "|".join(skin_data["oils"]),
-                    "AI + Questionnaire Analysis"
-                )
-            else:
-                await conn.execute(
-                    """INSERT INTO analyses (id, user_id, skin_type, skin_name, confidence, characteristics, recommendations, recommended_oils, method) 
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    analysis_id, user_id, final_skin_type, skin_data["name"], final_confidence,
-                    "|".join(skin_data["characteristics"]),
-                    "|".join(personalized_recommendations),
-                    "|".join(skin_data["oils"]),
-                    "AI + Questionnaire Analysis"
-                )
-            
-            # Save questionnaire
-            if hasattr(conn, 'execute'):
-                await conn.execute(
-                    """INSERT INTO skin_questionnaires 
-                       (id, user_id, self_assessed_skin_type, calculated_skin_type, confidence, matching_percentage,
-                        oiliness, dryness, sensitivity, acne_frequency, redness, pores_size, texture, uses_sunscreen)
-                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)""",
-                    questionnaire_id, user_id, questionnaire_data.get("self_assessed_skin_type", "normal"),
-                    q_skin_type, q_confidence, matching,
-                    questionnaire_data.get("oiliness", 3), questionnaire_data.get("dryness", 3),
-                    questionnaire_data.get("sensitivity", 3), questionnaire_data.get("acne_frequency", 3),
-                    questionnaire_data.get("redness", 3), questionnaire_data.get("pores_size", 3),
-                    questionnaire_data.get("texture", 3), 1 if questionnaire_data.get("uses_sunscreen", False) else 0
-                )
-            else:
-                await conn.execute(
-                    """INSERT INTO skin_questionnaires 
-                       (id, user_id, self_assessed_skin_type, calculated_skin_type, confidence, matching_percentage,
-                        oiliness, dryness, sensitivity, acne_frequency, redness, pores_size, texture, uses_sunscreen)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    questionnaire_id, user_id, questionnaire_data.get("self_assessed_skin_type", "normal"),
-                    q_skin_type, q_confidence, matching,
-                    questionnaire_data.get("oiliness", 3), questionnaire_data.get("dryness", 3),
-                    questionnaire_data.get("sensitivity", 3), questionnaire_data.get("acne_frequency", 3),
-                    questionnaire_data.get("redness", 3), questionnaire_data.get("pores_size", 3),
-                    questionnaire_data.get("texture", 3), 1 if questionnaire_data.get("uses_sunscreen", False) else 0
-                )
+            await db_execute(
+                conn,
+                """INSERT INTO analyses (id, user_id, skin_type, skin_name, confidence, characteristics, recommendations, recommended_oils, method)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)""",
+                analysis_id, user_id, final_skin_type, skin_data["name"], final_confidence,
+                "|".join(skin_data["characteristics"]),
+                "|".join(personalized_recommendations),
+                "|".join(skin_data["oils"]),
+                "AI + Questionnaire Analysis"
+            )
+            await db_execute(
+                conn,
+                """INSERT INTO skin_questionnaires
+                   (id, user_id, self_assessed_skin_type, calculated_skin_type, confidence, matching_percentage,
+                    oiliness, dryness, sensitivity, acne_frequency, redness, pores_size, texture, uses_sunscreen)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)""",
+                questionnaire_id, user_id, questionnaire_data.get("self_assessed_skin_type", "normal"),
+                q_skin_type, q_confidence, matching,
+                questionnaire_data.get("oiliness", 3), questionnaire_data.get("dryness", 3),
+                questionnaire_data.get("sensitivity", 3), questionnaire_data.get("acne_frequency", 3),
+                questionnaire_data.get("redness", 3), questionnaire_data.get("pores_size", 3),
+                questionnaire_data.get("texture", 3), 1 if questionnaire_data.get("uses_sunscreen", False) else 0
+            )
+            await create_notification(
+                conn,
+                user_id,
+                "Hybrid Skin Analysis Ready",
+                f"Your personalized {skin_data['name']} report is ready.",
+                "analysis_completed",
+                {"analysis_id": analysis_id, "skin_type": final_skin_type},
+            )
         
         return {
             "success": True,
@@ -1720,31 +1715,15 @@ async def analyze_with_questionnaire(
 async def debug_hybrid_analysis(analysis_id: str, user_id: str = Depends(verify_token)):
     """Debug endpoint to check hybrid analysis details"""
     async with get_db() as conn:
-        if hasattr(conn, 'fetchrow'):
-            analysis = await conn.fetchrow(
-                """SELECT * FROM analyses WHERE id = $1 AND user_id = $2""",
-                analysis_id, user_id
-            )
-            questionnaire = await conn.fetchrow(
-                """SELECT * FROM skin_questionnaires WHERE user_id = $2 ORDER BY created_at DESC LIMIT 1""",
-                user_id
-            )
-        else:
-            cursor = await conn.execute(
-                """SELECT * FROM analyses WHERE id = ? AND user_id = ?""",
-                (analysis_id, user_id)
-            )
-            analysis = await cursor.fetchone()
-            
-            cursor2 = await conn.execute(
-                """SELECT * FROM skin_questionnaires WHERE user_id = ? ORDER BY created_at DESC LIMIT 1""",
-                (user_id,)
-            )
-            questionnaire = await cursor2.fetchone()
-        
+        analysis = await db_fetchrow(
+            conn, "SELECT * FROM analyses WHERE id = $1 AND user_id = $2", analysis_id, user_id
+        )
+        questionnaire = await db_fetchrow(
+            conn, "SELECT * FROM skin_questionnaires WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1", user_id
+        )
         return {
-            "analysis": dict(analysis) if analysis else None,
-            "questionnaire": dict(questionnaire) if questionnaire else None,
+            "analysis": analysis,
+            "questionnaire": questionnaire,
             "message": "Debug information for hybrid analysis"
         }
 
@@ -1817,21 +1796,14 @@ Be natural - don't say "I'm a skincare expert" every time. Just be helpful like 
         try:
             async with get_db() as conn:
                 chat_id = str(uuid.uuid4())
-                if hasattr(conn, 'execute'):
-                    await conn.execute(
-                        """INSERT INTO chat_history (id, user_id, user_message, assistant_response, provider, skin_context) 
-                           VALUES ($1, $2, $3, $4, $5, $6)""",
-                        chat_id, user_id, request.message, result["response"], result.get("provider"), 
-                        latest_analysis["skin_type"] if latest_analysis else None
-                    )
-                else:
-                    await conn.execute(
-                        """INSERT INTO chat_history (id, user_id, user_message, assistant_response, provider, skin_context) 
-                           VALUES (?, ?, ?, ?, ?, ?)""",
-                        chat_id, user_id, request.message, result["response"], result.get("provider"), 
-                        latest_analysis["skin_type"] if latest_analysis else None
-                    )
-        except:
+                await db_execute(
+                    conn,
+                    """INSERT INTO chat_history (id, user_id, user_message, assistant_response, provider, skin_context)
+                       VALUES ($1, $2, $3, $4, $5, $6)""",
+                    chat_id, user_id, request.message, result["response"], result.get("provider"),
+                    latest_analysis["skin_type"] if latest_analysis else None
+                )
+        except Exception:
             pass
     
     if not result.get("response"):
@@ -1842,51 +1814,37 @@ Be natural - don't say "I'm a skincare expert" every time. Just be helpful like 
 @app.get("/chat/history")
 async def get_chat_history(limit: int = 50, user_id: str = Depends(verify_token)):
     async with get_db() as conn:
-        if hasattr(conn, 'fetch'):
-            history = await conn.fetch(
-                "SELECT id, user_message, assistant_response, provider, created_at FROM chat_history WHERE user_id = $1 ORDER BY created_at ASC LIMIT $2",
-                user_id, limit
-            )
-        else:
-            cursor = await conn.execute(
-                "SELECT id, user_message, assistant_response, provider, created_at FROM chat_history WHERE user_id = ? ORDER BY created_at ASC LIMIT ?",
-                (user_id, limit)
-            )
-            history = await cursor.fetchall()
+        history = await db_fetch(
+            conn,
+            "SELECT id, user_message, assistant_response, provider, created_at FROM chat_history WHERE user_id = $1 ORDER BY created_at ASC LIMIT $2",
+            user_id, limit
+        )
         
         messages = []
         for h in history:
-            messages.append({"role": "user", "content": h["user_message"], "timestamp": h["created_at"]})
-            messages.append({"role": "assistant", "content": h["assistant_response"], "timestamp": h["created_at"]})
+            ts = h["created_at"].isoformat() if hasattr(h.get("created_at"), "isoformat") else h.get("created_at")
+            messages.append({"role": "user", "content": h["user_message"], "timestamp": ts})
+            messages.append({"role": "assistant", "content": h["assistant_response"], "timestamp": ts})
         
         return {"success": True, "messages": messages, "total": len(history)}
 
 @app.delete("/chat/history")
 async def clear_chat_history(user_id: str = Depends(verify_token)):
     async with get_db() as conn:
-        if hasattr(conn, 'execute'):
-            await conn.execute("DELETE FROM chat_history WHERE user_id = $1", user_id)
-        else:
-            await conn.execute("DELETE FROM chat_history WHERE user_id = ?", (user_id,))
+        await db_execute(conn, "DELETE FROM chat_history WHERE user_id = $1", user_id)
     return {"success": True, "message": "Chat history cleared"}
 
 # ============================================
-# PRODUCT ENDPOINTS
+# ROUTERS (Store, Scanner, Promoter, Subscriptions, Withdrawals, Notifications, Admin)
 # ============================================
 
-@app.get("/products")
-async def get_products(category: Optional[str] = None, limit: int = 20, offset: int = 0):
-    async with get_db() as conn:
-        if hasattr(conn, 'fetch'):
-            products = await conn.fetch("SELECT * FROM products WHERE is_approved = 1 LIMIT $1 OFFSET $2", limit, offset)
-        else:
-            cursor = await conn.execute("SELECT * FROM products WHERE is_approved = 1 LIMIT ? OFFSET ?", (limit, offset))
-            products = await cursor.fetchall()
-        return {"success": True, "products": [dict(p) for p in products]}
-
-@app.get("/products/categories")
-async def get_categories():
-    return {"success": True, "categories": ["cleanser", "moisturizer", "sunscreen", "serum", "mask", "toner"]}
+app.include_router(notifications_router.router)
+app.include_router(store_router.router)
+app.include_router(scanner_router.router)
+app.include_router(promoter_router.router)
+app.include_router(subscriptions_router.router)
+app.include_router(withdrawals_router.router)
+app.include_router(admin_router.router)
 
 # ============================================
 # ADDITIONAL ENDPOINTS FOR FLUTTER PROFILE SCREEN
@@ -2031,85 +1989,39 @@ async def delete_account(
     """Permanently delete user account and all associated data"""
     try:
         async with get_db() as conn:
-            # 1. Verify user exists and get data
-            if hasattr(conn, 'fetchrow'):
-                user = await conn.fetchrow(
-                    "SELECT id, email, name, password_hash, role, profile_image FROM users WHERE id = $1",
-                    user_id
-                )
-            else:
-                cursor = await conn.execute(
-                    "SELECT id, email, name, password_hash, role, profile_image FROM users WHERE id = ?",
-                    (user_id,)
-                )
-                user = await cursor.fetchone()
-            
+            user = await db_fetchrow(
+                conn,
+                "SELECT id, email, name, password_hash, role, profile_image FROM users WHERE id = $1",
+                user_id
+            )
             if not user:
                 raise HTTPException(status_code=404, detail="User not found")
-            
-            # 2. Verify password if provided (recommended for security)
-            if password:
-                if not verify_password(password, user["password_hash"]):
-                    raise HTTPException(status_code=401, detail="Incorrect password")
-            
-            # 3. Delete profile image if exists
+
+            if password and not verify_password(password, user["password_hash"]):
+                raise HTTPException(status_code=401, detail="Incorrect password")
+
             if user.get("profile_image"):
                 profile_path = os.path.join(UPLOAD_DIR, os.path.basename(user["profile_image"]))
                 if os.path.exists(profile_path):
                     os.remove(profile_path)
-                    logger.info(f"Deleted profile image for user {user_id}")
-            
-            # 4. Delete user's analysis history
-            if hasattr(conn, 'execute'):
-                await conn.execute("DELETE FROM analyses WHERE user_id = $1", user_id)
-                logger.info(f"Deleted analyses for user {user_id}")
-                
-                # 5. Delete chat history
-                await conn.execute("DELETE FROM chat_history WHERE user_id = $1", user_id)
-                logger.info(f"Deleted chat history for user {user_id}")
-                
-                # 6. Delete skin questionnaires
-                await conn.execute("DELETE FROM skin_questionnaires WHERE user_id = $1", user_id)
-                logger.info(f"Deleted questionnaires for user {user_id}")
-                
-                # 7. Delete user's products if vendor
-                if user["role"] == "vendor":
-                    await conn.execute("DELETE FROM products WHERE vendor_id = $1", user_id)
-                    logger.info(f"Deleted products for vendor {user_id}")
-                
-                # 8. Delete user's orders
-                await conn.execute("DELETE FROM orders WHERE user_id = $1", user_id)
-                logger.info(f"Deleted orders for user {user_id}")
-                
-                # 9. Delete user's reviews
-                await conn.execute("DELETE FROM reviews WHERE user_id = $1", user_id)
-                logger.info(f"Deleted reviews for user {user_id}")
-                
-                # 10. Finally, delete the user record
-                await conn.execute("DELETE FROM users WHERE id = $1", user_id)
-                logger.info(f"Deleted user account {user_id} ({user['email']})")
-            else:
-                # SQLite version
-                await conn.execute("DELETE FROM analyses WHERE user_id = ?", (user_id,))
-                await conn.execute("DELETE FROM chat_history WHERE user_id = ?", (user_id,))
-                await conn.execute("DELETE FROM skin_questionnaires WHERE user_id = ?", (user_id,))
-                
-                if user["role"] == "vendor":
-                    await conn.execute("DELETE FROM products WHERE vendor_id = ?", (user_id,))
-                
-                await conn.execute("DELETE FROM orders WHERE user_id = ?", (user_id,))
-                await conn.execute("DELETE FROM reviews WHERE user_id = ?", (user_id,))
-                await conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
-                logger.info(f"Deleted user account {user_id} ({user['email']})")
-        
-        # Log deletion for audit (optional - you can add a deleted_users table)
-        await log_account_deletion(user_id, user["email"], user["name"])
-        
-        return {
-            "success": True,
-            "message": "Account permanently deleted successfully"
-        }
-        
+
+            await db_execute(conn, "DELETE FROM analyses WHERE user_id = $1", user_id)
+            await db_execute(conn, "DELETE FROM chat_history WHERE user_id = $1", user_id)
+            await db_execute(conn, "DELETE FROM skin_questionnaires WHERE user_id = $1", user_id)
+            if user["role"] == "vendor":
+                await db_execute(
+                    conn,
+                    "DELETE FROM products WHERE store_id IN (SELECT id FROM stores WHERE owner_id = $1)",
+                    user_id
+                )
+            await db_execute(conn, "DELETE FROM orders WHERE user_id = $1", user_id)
+            await db_execute(conn, "DELETE FROM reviews WHERE user_id = $1", user_id)
+            await db_execute(conn, "DELETE FROM notifications WHERE user_id = $1", user_id)
+            await db_execute(conn, "DELETE FROM users WHERE id = $1", user_id)
+
+        await log_account_deletion(user_id, user["email"], user.get("name"))
+        return {"success": True, "message": "Account permanently deleted successfully"}
+
     except HTTPException:
         raise
     except Exception as e:
@@ -2119,15 +2031,11 @@ async def delete_account(
 async def log_account_deletion(user_id: str, email: str, name: str = None):
     """Log account deletion for audit purposes"""
     try:
-        # Create audit log directory if not exists
         audit_dir = "logs/audit"
         os.makedirs(audit_dir, exist_ok=True)
-        
         audit_file = os.path.join(audit_dir, f"deleted_accounts_{datetime.now().strftime('%Y%m')}.log")
-        
         with open(audit_file, "a") as f:
             f.write(f"{datetime.now().isoformat()} | {user_id} | {email} | {name or 'No name'}\n")
-        
         logger.info(f"Audit log created for deleted account {email}")
     except Exception as e:
         logger.error(f"Failed to log account deletion: {e}")
@@ -2141,25 +2049,11 @@ async def deactivate_account(user_id: str = Depends(verify_token)):
     """Soft delete - deactivate account (can be restored within 30 days)"""
     try:
         async with get_db() as conn:
-            if hasattr(conn, 'execute'):
-                await conn.execute(
-                    """UPDATE users 
-                       SET is_active = 0, 
-                           deactivated_at = CURRENT_TIMESTAMP,
-                           updated_at = CURRENT_TIMESTAMP 
-                       WHERE id = $1""",
-                    user_id
-                )
-            else:
-                await conn.execute(
-                    """UPDATE users 
-                       SET is_active = 0, 
-                           deactivated_at = CURRENT_TIMESTAMP,
-                           updated_at = CURRENT_TIMESTAMP 
-                       WHERE id = ?""",
-                    (user_id,)
-                )
-        
+            await db_execute(
+                conn,
+                "UPDATE users SET is_active = 0, deactivated_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $1",
+                user_id
+            )
         return {
             "success": True,
             "message": "Account deactivated. You have 30 days to restore before permanent deletion."
@@ -2173,57 +2067,30 @@ async def restore_account(user_id: str = Depends(verify_token)):
     """Restore a deactivated account"""
     try:
         async with get_db() as conn:
-            if hasattr(conn, 'fetchrow'):
-                user = await conn.fetchrow(
-                    "SELECT deactivated_at FROM users WHERE id = $1 AND is_active = 0",
-                    user_id
-                )
-            else:
-                cursor = await conn.execute(
-                    "SELECT deactivated_at FROM users WHERE id = ? AND is_active = 0",
-                    (user_id,)
-                )
-                user = await cursor.fetchone()
-            
+            user = await db_fetchrow(
+                conn, "SELECT deactivated_at FROM users WHERE id = $1 AND is_active = 0", user_id
+            )
             if not user:
                 raise HTTPException(status_code=404, detail="No deactivated account found")
-            
-            # Check if within 30-day grace period
-            deactivated_at = user["deactivated_at"]
+
+            deactivated_at = user.get("deactivated_at")
             if hasattr(deactivated_at, 'timestamp'):
                 days_deactivated = (datetime.now() - deactivated_at).days
             else:
                 days_deactivated = 0
-            
+
             if days_deactivated > 30:
                 raise HTTPException(
-                    status_code=400, 
+                    status_code=400,
                     detail="Account is beyond 30-day recovery period and has been permanently deleted"
                 )
-            
-            if hasattr(conn, 'execute'):
-                await conn.execute(
-                    """UPDATE users 
-                       SET is_active = 1, 
-                           deactivated_at = NULL,
-                           updated_at = CURRENT_TIMESTAMP 
-                       WHERE id = $1""",
-                    user_id
-                )
-            else:
-                await conn.execute(
-                    """UPDATE users 
-                       SET is_active = 1, 
-                           deactivated_at = NULL,
-                           updated_at = CURRENT_TIMESTAMP 
-                       WHERE id = ?""",
-                    (user_id,)
-                )
-        
-        return {
-            "success": True,
-            "message": "Account restored successfully"
-        }
+
+            await db_execute(
+                conn,
+                "UPDATE users SET is_active = 1, deactivated_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = $1",
+                user_id
+            )
+        return {"success": True, "message": "Account restored successfully"}
     except HTTPException:
         raise
     except Exception as e:
@@ -2235,47 +2102,26 @@ async def restore_account(user_id: str = Depends(verify_token)):
 # ============================================
 
 async def cleanup_deactivated_accounts():
-    """Run this as a scheduled task (e.g., daily cron job) to permanently delete accounts deactivated > 30 days"""
+    """Run this as a scheduled task to permanently delete accounts deactivated > 30 days"""
     try:
+        cutoff = datetime.utcnow() - timedelta(days=30)
         async with get_db() as conn:
-            # Find accounts deactivated more than 30 days ago
-            if hasattr(conn, 'fetch'):
-                old_accounts = await conn.fetch(
-                    """SELECT id, email, profile_image 
-                       FROM users 
-                       WHERE is_active = 0 
-                       AND deactivated_at < datetime('now', '-30 days')"""
-                )
-            else:
-                cursor = await conn.execute(
-                    """SELECT id, email, profile_image 
-                       FROM users 
-                       WHERE is_active = 0 
-                       AND deactivated_at < datetime('now', '-30 days')"""
-                )
-                old_accounts = await cursor.fetchall()
-            
+            old_accounts = await db_fetch(
+                conn,
+                "SELECT id, email, profile_image FROM users WHERE is_active = 0 AND deactivated_at < $1",
+                cutoff
+            )
             for account in old_accounts:
-                # Delete profile image
                 if account.get("profile_image"):
                     profile_path = os.path.join(UPLOAD_DIR, os.path.basename(account["profile_image"]))
                     if os.path.exists(profile_path):
                         os.remove(profile_path)
-                
-                # Delete all user data
-                if hasattr(conn, 'execute'):
-                    await conn.execute("DELETE FROM analyses WHERE user_id = $1", account["id"])
-                    await conn.execute("DELETE FROM chat_history WHERE user_id = $1", account["id"])
-                    await conn.execute("DELETE FROM skin_questionnaires WHERE user_id = $1", account["id"])
-                    await conn.execute("DELETE FROM users WHERE id = $1", account["id"])
-                else:
-                    await conn.execute("DELETE FROM analyses WHERE user_id = ?", (account["id"],))
-                    await conn.execute("DELETE FROM chat_history WHERE user_id = ?", (account["id"],))
-                    await conn.execute("DELETE FROM skin_questionnaires WHERE user_id = ?", (account["id"],))
-                    await conn.execute("DELETE FROM users WHERE id = ?", (account["id"],))
-                
+                await db_execute(conn, "DELETE FROM analyses WHERE user_id = $1", account["id"])
+                await db_execute(conn, "DELETE FROM chat_history WHERE user_id = $1", account["id"])
+                await db_execute(conn, "DELETE FROM skin_questionnaires WHERE user_id = $1", account["id"])
+                await db_execute(conn, "DELETE FROM users WHERE id = $1", account["id"])
                 logger.info(f"Permanently deleted deactivated account {account['email']} after 30-day grace period")
-        
+
         return {"success": True, "deleted": len(old_accounts)}
     except Exception as e:
         logger.error(f"Cleanup error: {e}")
@@ -2285,6 +2131,8 @@ async def cleanup_deactivated_accounts():
 # STATIC FILES
 # ============================================
 
+os.makedirs("uploads/profiles", exist_ok=True)
+os.makedirs("static", exist_ok=True)
 app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
 app.mount("/static", StaticFiles(directory="static"), name="static")
 

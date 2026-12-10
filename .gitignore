@@ -1,14 +1,9 @@
-# Hakikisha .gitignore ina hizi lines:
-echo "
 # Python
 __pycache__/
-*.pyc
-*.pyo
-*.pyd
-.Python
+*.py[cod]
+*$py.class
 env/
 venv/
-ENV/
 .venv/
 
 # Environment
@@ -16,11 +11,13 @@ ENV/
 .env.local
 .env.production
 
-# Database
+# Database & Logs
 *.db
 *.sqlite
 *.sqlite3
 skinglow.db
+skinglow.log
+logs/
 
 # Uploads
 uploads/
@@ -33,6 +30,3 @@ static/default-avatar.png
 # IDE
 .vscode/
 .idea/
-*.swp
-*.swo
-" > .gitignore
