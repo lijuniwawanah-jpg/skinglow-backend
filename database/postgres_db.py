@@ -236,24 +236,39 @@ async def _ensure_core_tables(conn) -> None:
 
 
 async def _ensure_default_admin(conn) -> None:
-    user_count = await db_fetchval(conn, "SELECT COUNT(*) FROM users", default=0)
-    if user_count == 0:
-        admin_id = str(uuid.uuid4())
-        admin_email = os.getenv("ADMIN_EMAIL", "admin@skinsightai.com")
-        admin_password = os.getenv("ADMIN_PASSWORD", "Admin@123456")
-        password_hash = hash_password(admin_password)
-        await db_execute(
-            conn,
-            """INSERT INTO users (id, email, password_hash, name, role, is_approved, is_active, email_verified)
-               VALUES ($1, $2, $3, $4, 'admin', 1, 1, 1)""",
-            admin_id,
-            admin_email,
-            password_hash,
-            "WAFUTE Super Admin",
-        )
-        logger.info("Default admin user created: %s", admin_email)
+    admin_email = os.getenv("ADMIN_EMAIL", "").strip().lower()
+    admin_password = os.getenv("ADMIN_PASSWORD", "")
 
+    if not admin_email or not admin_password:
+        logger.warning("ADMIN_EMAIL or ADMIN_PASSWORD is not configured.")
+        return
 
+    existing_admin = await db_fetchrow(
+        conn,
+        "SELECT id FROM users WHERE LOWER(email) = $1",
+        admin_email,
+    )
+
+    if existing_admin:
+        logger.info("Admin account already exists: %s", admin_email)
+        return
+
+    admin_id = str(uuid.uuid4())
+    password_hash = hash_password(admin_password)
+
+    await db_execute(
+        conn,
+        """INSERT INTO users
+           (id, email, password_hash, name, role, is_approved,
+            is_active, email_verified)
+           VALUES ($1, $2, $3, $4, 'admin', 1, 1, 1)""",
+        admin_id,
+        admin_email,
+        password_hash,
+        "WAFUTE Super Admin",
+    )
+
+    logger.info("Admin account created successfully: %s", admin_email)
 if not DATABASE_URL:
     import aiosqlite
 
