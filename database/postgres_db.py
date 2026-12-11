@@ -242,14 +242,14 @@ async def _ensure_default_admin(conn) -> None:
     if not admin_email or not admin_password:
         logger.warning("ADMIN_EMAIL or ADMIN_PASSWORD is not configured.")
         return
-
-    existing_admin = await db_fetchrow(
+    existing_admin_count = await db_fetchval(
         conn,
-        "SELECT id FROM users WHERE LOWER(email) = $1",
+        "SELECT COUNT(*) FROM users WHERE LOWER(email) = $1",
         admin_email,
+        default=0,
     )
 
-    if existing_admin:
+    if existing_admin_count:
         logger.info("Admin account already exists: %s", admin_email)
         return
 
